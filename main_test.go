@@ -1,5 +1,6 @@
 package main
 import (
+ "encoding/json"
  "net/http/httptest"
  "strings"
  "testing"
@@ -71,4 +72,35 @@ func TestStatusScope(t *testing.T){
  r:=httptest.NewRequest("GET","/builds/id",nil);r.SetPathValue("id","id");r.Header.Set("Authorization","Bearer "+tc.token)
  w:=httptest.NewRecorder();s.status(w,r);if w.Code!=tc.code{t.Fatal(w.Code)}
  }
+}
+
+func TestConfigValidation(t *testing.T) {
+ t.Setenv("TEST_BUILD_TOKEN",strings.Repeat("a",32))
+ dir:=t.TempDir()
+ cfg:=Config{Listen:"127.0.0.1:0",StateDirectory:dir,Targets:map[string]Target{"example":{TokenEnv:"TEST_BUILD_TOKEN",Directory:dir,Build:[]string{"/bin/true"},Publish:[]string{"/bin/true"},TimeoutSeconds:10}}}
+ for _,tc:=range []struct{name string; change func(*Config); want string}{
+ {"valid",func(c *Config){},""},
+ {"listener",func(c *Config){c.Listen=""},"Listen"},
+ {"state",func(c *Config){c.StateDirectory="relative"},"StateDirectory"},
+ {"token",func(c *Config){v:=c.Targets["example"];v.TokenEnv="MISSING_TEST_TOKEN";c.Targets["example"]=v},"token environment"},
+ {"command",func(c *Config){v:=c.Targets["example"];v.Build=[]string{"relative"};c.Targets["example"]=v},"Build requires"},
+ }{t.Run(tc.name,func(t *testing.T){
+ c:=cfg;c.Targets=map[string]Target{"example":cfg.Targets["example"]};tc.change(&c)
+ b,e:=json.Marshal(c);if e!=nil{t.Fatal(e)}
+ path:=filepath.Join(dir,"config.json");if e=os.WriteFile(path,b,0600);e!=nil{t.Fatal(e)}
+ _,e=loadConfig(path)
+ if tc.want==""{if e!=nil{t.Fatal(e)}}else if e==nil || !strings.Contains(e.Error(),tc.want){t.Fatalf("expected %q, got %v",tc.want,e)}
+ })}
+}
+func TestCredentialIsolationAndPhaseLogging(t *testing.T){
+ t.Setenv("TEST_TOKEN_A",strings.Repeat("a",32))
+ t.Setenv("TEST_TOKEN_B",strings.Repeat("b",32))
+ t.Setenv("TEST_BUILD_VALUE","available")
+ dir:=t.TempDir()
+ command:=[]string{"/bin/sh","-c",`test -z "${TEST_TOKEN_A+x}" && test -z "${TEST_TOKEN_B+x}" && test "$TEST_BUILD_VALUE" = available`}
+ s:=&Service{cfg:Config{StateDirectory:dir,Targets:map[string]Target{"a":{TokenEnv:"TEST_TOKEN_A",Directory:dir,Build:command,Publish:command,TimeoutSeconds:10},"b":{TokenEnv:"TEST_TOKEN_B"}}}}
+ status,_:=s.run(Job{ExternalID:"test",Target:"a"})
+ if status!="Succeeded"{t.Fatal(status)}
+ b,e:=os.ReadFile(filepath.Join(dir,"test.log"));if e!=nil{t.Fatal(e)}
+ for _,marker:=range []string{"Starting build","Completed build","Starting publication","Completed publication"}{if !strings.Contains(string(b),marker){t.Fatal("missing marker",marker)}}
 }
