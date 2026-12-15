@@ -1,0 +1,5 @@
+/static-build-service
+/config.json
+/state/
+.env
+*.local.json
