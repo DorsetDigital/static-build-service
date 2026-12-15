@@ -10,6 +10,7 @@ import (
  "fmt"
  "io"
  "log"
+ "net"
  "net/http"
  "os"
  "os/exec"
@@ -47,10 +48,19 @@ func loadConfig(path string) (Config,error) {
  var c Config
  f,e:=os.Open(path); if e!=nil{return c,e}; defer f.Close()
  d:=json.NewDecoder(f); d.DisallowUnknownFields()
- if e=d.Decode(&c);e!=nil{return c,e}
- if c.Listen=="" || !filepath.IsAbs(c.StateDirectory) || len(c.Targets)==0{return c,errors.New("missing listener, absolute state directory or targets")}
+ if e=d.Decode(&c);e!=nil{return c,fmt.Errorf("decode configuration: %w",e)}
+ if d.Decode(new(any))!=io.EOF{return c,errors.New("configuration must contain exactly one JSON object")}
+ if c.Listen==""{return c,errors.New("Listen is required")}
+ if !filepath.IsAbs(c.StateDirectory){return c,errors.New("StateDirectory must be absolute")}
+ if len(c.Targets)==0{return c,errors.New("at least one target is required")}
  for name,t:=range c.Targets {
- if name=="" || len(os.Getenv(t.TokenEnv))<32 || !filepath.IsAbs(t.Directory) || len(t.Build)==0 || len(t.Publish)==0 || !filepath.IsAbs(t.Build[0]) || !filepath.IsAbs(t.Publish[0]) || t.TimeoutSeconds<=0 || t.TimeoutSeconds>86400{return c,fmt.Errorf("invalid target %q",name)}
+ if name==""{return c,errors.New("target name must not be empty")}
+ if t.TokenEnv=="" || strings.ContainsAny(t.TokenEnv,"=\x00"){return c,fmt.Errorf("target %q: invalid TokenEnv",name)}
+ if len(os.Getenv(t.TokenEnv))<32{return c,fmt.Errorf("target %q: token environment variable must contain at least 32 bytes",name)}
+ if !filepath.IsAbs(t.Directory){return c,fmt.Errorf("target %q: Directory must be absolute",name)}
+ if len(t.Build)==0 || !filepath.IsAbs(t.Build[0]){return c,fmt.Errorf("target %q: Build requires an absolute executable path",name)}
+ if len(t.Publish)==0 || !filepath.IsAbs(t.Publish[0]){return c,fmt.Errorf("target %q: Publish requires an absolute executable path",name)}
+ if t.TimeoutSeconds<=0 || t.TimeoutSeconds>86400{return c,fmt.Errorf("target %q: TimeoutSeconds must be between 1 and 86400",name)}
  }
  return c,nil
 }
@@ -88,6 +98,7 @@ func (s *Service) submit(w http.ResponseWriter,r *http.Request) {
  s.jobs=append(s.jobs,j)
  if e:=s.save();e!=nil{log.Fatal("state persistence failed: ",e)}
  select{case s.wake<-struct{}{}:default:}
+ log.Printf("job %s accepted",j.ExternalID)
  respond(w,202,j)
 }
 func (s *Service) status(w http.ResponseWriter,r *http.Request) {
@@ -99,9 +110,12 @@ func (s *Service) run(j Job) (string,string) {
  t,ok:=s.cfg.Targets[j.Target];if !ok{return "Failed","Target unavailable"}
  f,e:=os.OpenFile(filepath.Join(s.cfg.StateDirectory,j.ExternalID+".log"),os.O_CREATE|os.O_EXCL|os.O_WRONLY,0600)
  if e!=nil{return "Failed","Cannot create build log"};defer f.Close()
+ phaseLog:=log.New(f,"",log.LstdFlags|log.LUTC)
  ctx,cancel:=context.WithTimeout(context.Background(),time.Duration(t.TimeoutSeconds)*time.Second);defer cancel()
  for phase,args:=range [][]string{t.Build,t.Publish}{
  if ctx.Err()!=nil{return "Failed","Execution timed out"}
+ phaseName:=[]string{"build","publication"}[phase]
+ phaseLog.Printf("Starting %s",phaseName)
  cmd:=exec.CommandContext(ctx,args[0],args[1:]...)
  cmd.Dir=t.Directory;cmd.Stdout=f;cmd.Stderr=f
  cmd.SysProcAttr=&syscall.SysProcAttr{Setpgid:true}
@@ -110,8 +124,9 @@ func (s *Service) run(j Job) (string,string) {
  cmd.Env=[]string{}
  // Do not inherit API credentials.
  for _,v:=range os.Environ(){keep:=true;for _,target:=range s.cfg.Targets{if strings.HasPrefix(v,target.TokenEnv+"="){keep=false}};if keep{cmd.Env=append(cmd.Env,v)}}
- if e:=cmd.Run();e!=nil{if phase==1{return "Unknown","Publication outcome uncertain; inspect local log"};return "Failed","Build failed; inspect local log"}
+ if e:=cmd.Run();e!=nil{phaseLog.Printf("%s failed: %v",phaseName,e);if phase==1{return "Unknown","Publication outcome uncertain; inspect local log"};return "Failed","Build failed; inspect local log"}
  if ctx.Err()!=nil{if phase==1{return "Unknown","Publication timed out"};return "Failed","Build timed out"}
+ phaseLog.Printf("Completed %s",phaseName)
  }
  return "Succeeded","Build and publication completed"
 }
@@ -124,9 +139,11 @@ func (s *Service) worker(){
  s.jobs[i].Status="Running";s.jobs[i].Message="Executing build"
  if e:=s.save();e!=nil{log.Fatal(e)}
  j:=s.jobs[i];s.mu.Unlock()
+ log.Printf("job %s running",j.ExternalID)
  status,message:=s.run(j)
  s.mu.Lock();s.jobs[i].Status=status;s.jobs[i].Message=message
  if e:=s.save();e!=nil{log.Fatal(e)};s.mu.Unlock()
+ log.Printf("job %s completed: %s",j.ExternalID,status)
  }
  }
 }
@@ -147,7 +164,9 @@ func main(){
  s:=&Service{cfg:c,wake:make(chan struct{},1)}
  if e=s.recover();e!=nil{log.Fatal(e)}
  mux:=http.NewServeMux();mux.HandleFunc("POST /builds",s.submit);mux.HandleFunc("GET /builds/{id}",s.status)
- go s.worker();s.wake<-struct{}{}
  server:=&http.Server{Addr:c.Listen,Handler:mux,ReadHeaderTimeout:5*time.Second,ReadTimeout:10*time.Second,WriteTimeout:10*time.Second,IdleTimeout:30*time.Second}
- log.Fatal(server.ListenAndServe())
+ listener,e:=net.Listen("tcp",c.Listen);if e!=nil{log.Fatal(e)}
+ go s.worker();s.wake<-struct{}{}
+ log.Printf("build service listening on %s with %d configured targets",listener.Addr(),len(c.Targets))
+ log.Fatal(server.Serve(listener))
 }
